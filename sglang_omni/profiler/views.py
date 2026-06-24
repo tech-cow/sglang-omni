@@ -138,6 +138,11 @@ _STAGE_INTERVAL_EVENTS = (
     ("encoder_start", "encoder_end"),
     ("preprocess_start", "preprocess_end"),
     ("scheduler_request_build_start", "scheduler_request_build_end"),
+    # Qwen3-ASR request-build sub-stages (issue #831): attribute the build cost
+    # to audio decode vs mel feature extraction vs sglang request assembly.
+    ("asr_decode_start", "asr_decode_end"),
+    ("asr_feature_start", "asr_feature_end"),
+    ("asr_assemble_start", "asr_assemble_end"),
     ("scheduler_prefill_start", "stage_first_stream_chunk_sent"),
     ("scheduler_prefill_start", "scheduler_first_emit"),
 )

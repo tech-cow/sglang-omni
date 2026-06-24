@@ -31,6 +31,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 
+from sglang_omni.profiler.event_recorder import emit as _emit_event
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.sglang_backend import SGLangARRequestData
 
@@ -167,8 +168,16 @@ def make_qwen3_asr_scheduler_adapters(
 
     def request_builder(payload: StagePayload) -> Qwen3ASRRequestData:
         params = payload.request.params or {}
+        rid = payload.request_id
+        # Sub-stage instrumentation. ``scheduler_request_build`` wraps exactly
+        # this call, and its cost (issue #831) needs attributing across the
+        # three phases below: audio decode (torchaudio backend) vs mel feature
+        # extraction vs sglang request assembly. ``emit`` is a no-op unless a
+        # profiler run is active, so this is free on the hot path otherwise.
+        _emit_event(request_id=rid, stage=None, event_name="asr_decode_start")
         audio = load_audio(_audio_source_from_payload(payload))
         audio_duration_s = float(len(audio) / _SAMPLE_RATE)
+        _emit_event(request_id=rid, stage=None, event_name="asr_decode_end")
         fingerprint = _audio_fingerprint(audio)
 
         # note (Jeffro Qu): unlike Whisper's default 30s window, here we pad the mel to the clip's true length.
@@ -179,6 +188,7 @@ def make_qwen3_asr_scheduler_adapters(
         # refs:
         #  https://github.com/huggingface/transformers/blob/main/src/transformers/models/whisper/feature_extraction_whisper.py
         #  https://github.com/huggingface/transformers/issues/26241
+        _emit_event(request_id=rid, stage=None, event_name="asr_feature_start")
         extracted = feature_extractor(
             audio,
             sampling_rate=_SAMPLE_RATE,
@@ -198,10 +208,12 @@ def make_qwen3_asr_scheduler_adapters(
         # frames; its no-mask branch transposes wrong, so the mask path must be taken.
         num_mel_frames = int(feature_attention_mask.sum().item())
         num_audio_tokens = int(qwen3_asr_num_audio_tokens(num_mel_frames))
+        _emit_event(request_id=rid, stage=None, event_name="asr_feature_end")
         logger.debug(
             f"[qwen3-asr] mel_frames={num_mel_frames} "
             f"num_audio_tokens={num_audio_tokens} feat_shape={tuple(features.shape)}"
         )
+        _emit_event(request_id=rid, stage=None, event_name="asr_assemble_start")
 
         lang_raw = str(params.get("language") or "en").strip().lower()
         forced_language = {"zh": "Chinese", "cn": "Chinese"}.get(
@@ -273,6 +285,7 @@ def make_qwen3_asr_scheduler_adapters(
         req.multimodal_inputs = mm_inputs
         req._codec_suppress_tokens = None
 
+        _emit_event(request_id=rid, stage=None, event_name="asr_assemble_end")
         return Qwen3ASRRequestData(
             input_ids=torch.tensor(input_ids, dtype=torch.long),
             req=req,
