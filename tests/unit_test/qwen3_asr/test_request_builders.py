@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -93,7 +94,7 @@ def test_qwen3_asr_request_builder_records_inclusive_audio_offsets(monkeypatch) 
     monkeypatch.setattr(
         request_builders,
         "load_audio",
-        lambda source: np.zeros(1600, dtype=np.float32),
+        lambda source, **kwargs: np.zeros(1600, dtype=np.float32),
     )
     request_builder, _ = make_qwen3_asr_scheduler_adapters(
         tokenizer=_FakeTokenizer(),
@@ -115,6 +116,43 @@ def test_qwen3_asr_request_builder_records_inclusive_audio_offsets(monkeypatch) 
     assert data.prompt_token_ids[start : end + 1] == (
         [audio_item.pad_value] * num_audio_tokens
     )
+
+
+def test_qwen3_asr_cached_resampler_matches_functional() -> None:
+    # PR-A/A1: the cached transforms.Resample must be numerically equivalent to
+    # functional.resample (same sinc kernel), so corpus_wer cannot move.
+    import torchaudio
+
+    torch.manual_seed(0)
+    wav = torch.randn(24000)
+    cached = request_builders._get_resampler(24000, request_builders._SAMPLE_RATE)(wav)
+    reference = torchaudio.functional.resample(
+        wav, 24000, request_builders._SAMPLE_RATE
+    )
+    assert cached.shape == reference.shape
+    assert torch.allclose(cached, reference, atol=1e-5)
+
+
+def test_qwen3_asr_fingerprint_raw_input_stable() -> None:
+    # PR-A/A2: hash the raw input (bytes/path) instead of the decoded buffer.
+    audio = np.zeros(1600, dtype=np.float32)
+    fp_bytes = request_builders._audio_fingerprint_for(b"wavbytes", audio)
+    # Same raw input -> same key regardless of the decoded buffer contents.
+    assert fp_bytes == request_builders._audio_fingerprint_for(
+        b"wavbytes", np.ones(10, dtype=np.float32)
+    )
+    assert fp_bytes == hashlib.blake2b(b"wavbytes", digest_size=16).hexdigest()
+    # Different audio -> different key.
+    assert request_builders._audio_fingerprint_for(b"other", audio) != fp_bytes
+    # Path/url string is hashed by value.
+    assert (
+        request_builders._audio_fingerprint_for("/tmp/a.wav", audio)
+        == hashlib.blake2b("/tmp/a.wav".encode("utf-8"), digest_size=16).hexdigest()
+    )
+    # Unknown input type falls back to hashing the decoded buffer (stable key).
+    assert request_builders._audio_fingerprint_for(
+        object(), audio
+    ) == request_builders._audio_fingerprint(audio)
 
 
 def test_qwen3_asr_result_adapter_decodes_without_text_round_trip() -> None:

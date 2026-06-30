@@ -19,6 +19,7 @@ import io
 import logging
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable
 
 import numpy as np
@@ -40,6 +41,20 @@ from .audio_lengths import qwen3_asr_num_audio_tokens
 logger = logging.getLogger(__name__)
 
 _SAMPLE_RATE = 16000
+
+
+@lru_cache(maxsize=16)
+def _get_resampler(orig_freq: int, new_freq: int):
+    """Cache the torchaudio resample kernel per source rate (issue #831, PR-A).
+
+    ``torchaudio.functional.resample`` rebuilds the sinc filter kernel on every
+    call; for a fixed (orig, target) pair that is wasted per-request work on the
+    decode hot path. ``transforms.Resample`` precomputes and reuses the same
+    kernel with identical default params, so output is numerically equivalent.
+    """
+    import torchaudio
+
+    return torchaudio.transforms.Resample(orig_freq=orig_freq, new_freq=new_freq)
 
 _AUDIO_START = "<|audio_start|>"
 _AUDIO_PAD = "<|audio_pad|>"
@@ -101,7 +116,7 @@ def load_audio(source: Any, *, request_id: str | None = None) -> np.ndarray:
             _emit_event(
                 request_id=request_id, stage=None, event_name="asr_decode_resample_start"
             )
-        audio = torchaudio.functional.resample(audio, sample_rate, _SAMPLE_RATE)
+        audio = _get_resampler(int(sample_rate), _SAMPLE_RATE)(audio)
         if request_id is not None:
             _emit_event(
                 request_id=request_id, stage=None, event_name="asr_decode_resample_end"
@@ -112,6 +127,23 @@ def load_audio(source: Any, *, request_id: str | None = None) -> np.ndarray:
 def _audio_fingerprint(audio: np.ndarray) -> str:
     contiguous = np.ascontiguousarray(audio, dtype=np.float32)
     return hashlib.blake2b(contiguous.tobytes(), digest_size=16).hexdigest()
+
+
+def _audio_fingerprint_for(source: Any, audio: np.ndarray) -> str:
+    """Fingerprint the raw input instead of the full decoded buffer (PR-A, A2).
+
+    The original ``_audio_fingerprint`` blake2b-hashes the entire decoded float
+    array (extra per-request scan on the scheduler thread). For the common cases
+    -- raw bytes or a path/url string -- the raw input is already a stable,
+    cheap-to-hash identity for the same audio, so hash that instead. Falls back
+    to hashing the decoded buffer for any other input type, preserving a stable
+    key for every input. Same audio -> same key (radix extra_key semantics hold).
+    """
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return hashlib.blake2b(bytes(source), digest_size=16).hexdigest()
+    if isinstance(source, str):
+        return hashlib.blake2b(source.encode("utf-8"), digest_size=16).hexdigest()
+    return _audio_fingerprint(audio)
 
 
 def _audio_fingerprint_int(fingerprint: str) -> int:
@@ -191,10 +223,11 @@ def make_qwen3_asr_scheduler_adapters(
         # extraction vs sglang request assembly. ``emit`` is a no-op unless a
         # profiler run is active, so this is free on the hot path otherwise.
         _emit_event(request_id=rid, stage=None, event_name="asr_decode_start")
-        audio = load_audio(_audio_source_from_payload(payload), request_id=rid)
+        audio_source = _audio_source_from_payload(payload)
+        audio = load_audio(audio_source, request_id=rid)
         audio_duration_s = float(len(audio) / _SAMPLE_RATE)
         _emit_event(request_id=rid, stage=None, event_name="asr_decode_end")
-        fingerprint = _audio_fingerprint(audio)
+        fingerprint = _audio_fingerprint_for(audio_source, audio)
 
         # note (Jeffro Qu): unlike Whisper's default 30s window, here we pad the mel to the clip's true length.
         # WhisperFeatureExtractor defaults to padding="max_length", padding every clip to nb_max_frames=3000 (~30s),
