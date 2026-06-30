@@ -70,7 +70,7 @@ def _audio_source_from_payload(payload: StagePayload) -> Any:
     return inputs
 
 
-def load_audio(source: Any) -> np.ndarray:
+def load_audio(source: Any, *, request_id: str | None = None) -> np.ndarray:
     import torchaudio
 
     if isinstance(source, memoryview):
@@ -78,18 +78,34 @@ def load_audio(source: Any) -> np.ndarray:
     if isinstance(source, bytearray):
         source = bytes(source)
 
+    # Sub-stage instrumentation (issue #831): asr_decode dominates request_build
+    # (~71%). Split it into the torchaudio backend load vs the resample kernel so
+    # we know which to optimize. ``emit`` is a no-op unless a profiler run is
+    # active, so this is free on the hot path; request_id=None skips emission.
+    if request_id is not None:
+        _emit_event(request_id=request_id, stage=None, event_name="asr_decode_load_start")
     if isinstance(source, bytes):
         audio, sample_rate = torchaudio.load(io.BytesIO(source))
     elif isinstance(source, str):
         audio, sample_rate = torchaudio.load(source)
     else:
         raise ValueError(f"Unsupported Qwen3-ASR audio input: {type(source).__name__}")
+    if request_id is not None:
+        _emit_event(request_id=request_id, stage=None, event_name="asr_decode_load_end")
 
     if audio.ndim == 2 and audio.shape[0] > 1:
         audio = audio.mean(dim=0, keepdim=True)
     audio = audio.squeeze(0).to(torch.float32)
     if sample_rate != _SAMPLE_RATE:
+        if request_id is not None:
+            _emit_event(
+                request_id=request_id, stage=None, event_name="asr_decode_resample_start"
+            )
         audio = torchaudio.functional.resample(audio, sample_rate, _SAMPLE_RATE)
+        if request_id is not None:
+            _emit_event(
+                request_id=request_id, stage=None, event_name="asr_decode_resample_end"
+            )
     return audio.cpu().numpy()
 
 
@@ -175,7 +191,7 @@ def make_qwen3_asr_scheduler_adapters(
         # extraction vs sglang request assembly. ``emit`` is a no-op unless a
         # profiler run is active, so this is free on the hot path otherwise.
         _emit_event(request_id=rid, stage=None, event_name="asr_decode_start")
-        audio = load_audio(_audio_source_from_payload(payload))
+        audio = load_audio(_audio_source_from_payload(payload), request_id=rid)
         audio_duration_s = float(len(audio) / _SAMPLE_RATE)
         _emit_event(request_id=rid, stage=None, event_name="asr_decode_end")
         fingerprint = _audio_fingerprint(audio)

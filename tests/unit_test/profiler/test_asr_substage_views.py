@@ -37,9 +37,14 @@ def _ev(request_id, stage, name, ts, **md):
 
 
 def test_asr_substages_in_stage_breakdown(tmp_path: Path) -> None:
-    # One ASR build: decode 10 ms, feature 2 ms, assemble 1 ms.
+    # One ASR build: decode 10 ms (= load 7 ms + resample 3 ms), feature 2 ms,
+    # assemble 1 ms.
     events = [
         _ev("r1", "asr", "asr_decode_start", 0),
+        _ev("r1", "asr", "asr_decode_load_start", 0),
+        _ev("r1", "asr", "asr_decode_load_end", 7_000_000),
+        _ev("r1", "asr", "asr_decode_resample_start", 7_000_000),
+        _ev("r1", "asr", "asr_decode_resample_end", 10_000_000),
         _ev("r1", "asr", "asr_decode_end", 10_000_000),
         _ev("r1", "asr", "asr_feature_start", 10_000_000),
         _ev("r1", "asr", "asr_feature_end", 12_000_000),
@@ -53,6 +58,12 @@ def test_asr_substages_in_stage_breakdown(tmp_path: Path) -> None:
 
     assert ("asr", "asr_decode_start->asr_decode_end") in by_key
     assert by_key[("asr", "asr_decode_start->asr_decode_end")].total_ms == 10.0
+    # decode split: load + resample sum back to the full decode interval.
+    assert by_key[("asr", "asr_decode_load_start->asr_decode_load_end")].total_ms == 7.0
+    assert (
+        by_key[("asr", "asr_decode_resample_start->asr_decode_resample_end")].total_ms
+        == 3.0
+    )
     assert by_key[("asr", "asr_feature_start->asr_feature_end")].total_ms == 2.0
     assert by_key[("asr", "asr_assemble_start->asr_assemble_end")].total_ms == 1.0
 

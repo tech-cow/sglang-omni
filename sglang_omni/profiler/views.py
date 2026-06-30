@@ -141,6 +141,10 @@ _STAGE_INTERVAL_EVENTS = (
     # Qwen3-ASR request-build sub-stages (issue #831): attribute the build cost
     # to audio decode vs mel feature extraction vs sglang request assembly.
     ("asr_decode_start", "asr_decode_end"),
+    # asr_decode is dominated by audio decode (~71% of build); split it into the
+    # torchaudio backend load vs the resample kernel to target the right one.
+    ("asr_decode_load_start", "asr_decode_load_end"),
+    ("asr_decode_resample_start", "asr_decode_resample_end"),
     ("asr_feature_start", "asr_feature_end"),
     ("asr_assemble_start", "asr_assemble_end"),
     ("scheduler_prefill_start", "stage_first_stream_chunk_sent"),
