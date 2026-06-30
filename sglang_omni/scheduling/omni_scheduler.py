@@ -14,11 +14,13 @@ inheriting from ``SGLangScheduler``.
 from __future__ import annotations
 
 import logging
+import os
 import queue as _queue_mod
 import threading
 import time
 import types
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 import torch
@@ -120,6 +122,13 @@ class OmniScheduler:
 
         # --- Request builder: StagePayload → SGLangARRequestData ----------
         self._request_builder = request_builder
+        # PR-B (issue #831): de-serialize the per-request build. request_builder
+        # is a pure payload->RequestData function (audio decode + mel + assemble)
+        # that holds no scheduler state, so it can run on a thread pool (the heavy
+        # decode/STFT release the GIL); only the post-build enqueue stays on the
+        # scheduler thread. Pool size via env SGLANG_OMNI_REQUEST_BUILDER_POOL_SIZE
+        # (1 => synchronous fallback; unset/0 => min(cpu, 8)).
+        self._request_builder_pool = self._make_request_builder_pool()
         self._result_adapter = result_adapter
         self._model_runner = model_runner
         self._stream_output_builder = stream_output_builder
@@ -476,7 +485,13 @@ class OmniScheduler:
         return recv_msgs
 
     def process_input_requests(self, recv_reqs):
-        """Convert incoming payloads to SGLang Reqs and enqueue."""
+        """Convert incoming payloads to SGLang Reqs and enqueue.
+
+        The per-request build (audio decode + mel + assemble) is de-serialized
+        onto a thread pool when enabled (issue #831); the post-build enqueue,
+        which touches shared scheduler state, always stays on this thread.
+        """
+        ready: list[tuple[str, Any, bool]] = []
         for payload in recv_reqs:
             req_id = payload.request_id
             buffered_chunks = self._pending_stream_chunks.pop(req_id, [])
@@ -494,52 +509,114 @@ class OmniScheduler:
             ):
                 self._deferred_request_payloads[req_id] = payload
                 continue
-            _emit_event(
-                request_id=req_id,
-                stage=None,
-                event_name="scheduler_request_build_start",
+            ready.append((req_id, payload, pending_stream_done))
+
+        if not ready:
+            return
+
+        # Build the batch in parallel (each build is a pure, GIL-releasing CPU
+        # job); fall back to in-line builds when the pool is disabled (default)
+        # or there is only one request to build.
+        pool = self._request_builder_pool
+        if pool is not None and len(ready) > 1:
+            built = list(
+                pool.map(lambda item: self._build_request_safe(item[0], item[1]), ready)
             )
-            try:
-                req_data = self._request_builder(payload)
-            except Exception as exc:
-                logger.exception(f"OmniScheduler: request builder failed for {req_id}")
+        else:
+            built = [self._build_request_safe(rid, pl) for rid, pl, _ in ready]
+
+        # Assemble/enqueue sequentially on the scheduler thread, in arrival order.
+        for (req_id, payload, pending_stream_done), (req_data, exc) in zip(ready, built):
+            if req_id in self._aborted_request_ids:
+                self._deferred_request_payloads.pop(req_id, None)
+                continue
+            if exc is not None:
                 self._emit_request_error(req_id, exc)
                 self.abort(req_id)
                 continue
-            if pending_stream_done:
-                self._pending_stream_done.discard(req_id)
-            self._deferred_request_payloads.pop(req_id, None)
-            req = req_data.req
-            req._omni_data = req_data
-            req_id = req.rid
-            _emit_event(
-                request_id=req_id,
-                stage=None,
-                event_name="scheduler_request_build_end",
+            self._finalize_built_request(req_id, payload, pending_stream_done, req_data)
+
+    def _make_request_builder_pool(self) -> ThreadPoolExecutor | None:
+        """Opt-in build thread pool (issue #831, PR-B).
+
+        Default OFF -- OmniScheduler is shared by all omni models and only the
+        Qwen3-ASR builder is verified pure/thread-safe, so the pool must be
+        enabled explicitly. Set ``SGLANG_OMNI_REQUEST_BUILDER_POOL_SIZE`` to an
+        int > 1 to parallelize per-request builds across that many threads.
+        """
+        if self._request_builder is None:
+            return None
+        raw = os.environ.get("SGLANG_OMNI_REQUEST_BUILDER_POOL_SIZE")
+        if not raw:
+            return None
+        try:
+            size = int(raw)
+        except ValueError:
+            logger.warning(
+                "Ignoring non-int SGLANG_OMNI_REQUEST_BUILDER_POOL_SIZE=%r", raw
             )
-            if bool(getattr(req_data, "enforce_request_limits", False)):
-                error_msg = self._prepare_request_limits(req_data)
-                if error_msg:
-                    self._emit_request_error(req_id, ValueError(error_msg))
-                    self.abort(req_id)
-                    continue
-            kv_error = self._request_kv_capacity_error(req)
-            if kv_error is not None:
-                logger.warning(
-                    f"Rejecting request {req_id} before scheduling: {kv_error}"
-                )
-                self._emit_request_error(req_id, ValueError(kv_error))
+            return None
+        if size <= 1:
+            return None
+        size = min(size, 32)
+        logger.info("OmniScheduler: request-builder thread pool enabled (size=%d)", size)
+        return ThreadPoolExecutor(max_workers=size, thread_name_prefix="omni-req-build")
+
+    def _build_request_safe(self, req_id: str, payload: Any):
+        """Run the (pure) request builder, possibly off the scheduler thread.
+
+        Returns ``(req_data, None)`` on success or ``(None, exc)`` on failure.
+        ``emit`` locks its writes (event_recorder), so the build sub-stage events
+        stay correctly attributed even under parallel execution.
+        """
+        _emit_event(
+            request_id=req_id,
+            stage=None,
+            event_name="scheduler_request_build_start",
+        )
+        try:
+            req_data = self._request_builder(payload)
+        except Exception as exc:  # surfaced to the caller for abort handling
+            logger.exception(f"OmniScheduler: request builder failed for {req_id}")
+            return None, exc
+        _emit_event(
+            request_id=req_data.req.rid,
+            stage=None,
+            event_name="scheduler_request_build_end",
+        )
+        return req_data, None
+
+    def _finalize_built_request(
+        self, req_id: str, payload: Any, pending_stream_done: bool, req_data: Any
+    ) -> None:
+        """Post-build validation + enqueue (scheduler thread only)."""
+        if pending_stream_done:
+            self._pending_stream_done.discard(req_id)
+        self._deferred_request_payloads.pop(req_id, None)
+        req = req_data.req
+        req._omni_data = req_data
+        req_id = req.rid
+        if bool(getattr(req_data, "enforce_request_limits", False)):
+            error_msg = self._prepare_request_limits(req_data)
+            if error_msg:
+                self._emit_request_error(req_id, ValueError(error_msg))
                 self.abort(req_id)
-                continue
-            self._initialize_request_stream_state(req_data, payload)
-            if req_id in self._aborted_request_ids:
-                continue
-            _emit_event(
-                request_id=req_id,
-                stage=None,
-                event_name="scheduler_queue_enter",
-            )
-            self.waiting_queue.append(req)
+                return
+        kv_error = self._request_kv_capacity_error(req)
+        if kv_error is not None:
+            logger.warning(f"Rejecting request {req_id} before scheduling: {kv_error}")
+            self._emit_request_error(req_id, ValueError(kv_error))
+            self.abort(req_id)
+            return
+        self._initialize_request_stream_state(req_data, payload)
+        if req_id in self._aborted_request_ids:
+            return
+        _emit_event(
+            request_id=req_id,
+            stage=None,
+            event_name="scheduler_queue_enter",
+        )
+        self.waiting_queue.append(req)
 
     def _prepare_request_limits(self, req_data: Any) -> str | None:
         req = req_data.req
