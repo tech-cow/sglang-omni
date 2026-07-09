@@ -133,6 +133,23 @@ def test_qwen3_asr_cached_resampler_matches_functional() -> None:
     assert torch.allclose(cached, reference, atol=1e-5)
 
 
+def test_qwen3_asr_decode_mono_f32_soundfile_wav() -> None:
+    # PR-A: soundfile WAV decode must reproduce the source PCM exactly (the
+    # microbenchmark measured max_abs_diff==0 vs torchaudio), so corpus_wer holds.
+    import io as _io
+
+    import soundfile as sf
+
+    rng = np.random.default_rng(0)
+    wav = (rng.standard_normal(2400).astype(np.float32) * 0.1)
+    buf = _io.BytesIO()
+    sf.write(buf, wav, 24000, format="WAV", subtype="FLOAT")
+    audio, sr = request_builders._decode_mono_f32(buf.getvalue())
+    assert sr == 24000
+    assert audio.dtype == torch.float32 and audio.ndim == 1
+    assert torch.allclose(audio, torch.from_numpy(wav), atol=1e-6)
+
+
 def test_qwen3_asr_fingerprint_raw_input_stable() -> None:
     # PR-A/A2: hash the raw input (bytes/path) instead of the decoded buffer.
     audio = np.zeros(1600, dtype=np.float32)

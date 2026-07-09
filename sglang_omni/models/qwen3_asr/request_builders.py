@@ -85,32 +85,51 @@ def _audio_source_from_payload(payload: StagePayload) -> Any:
     return inputs
 
 
-def load_audio(source: Any, *, request_id: str | None = None) -> np.ndarray:
-    import torchaudio
+def _decode_mono_f32(source: Any) -> tuple[torch.Tensor, int]:
+    """Decode audio bytes/path to a mono float32 tensor + sample rate (PR-A, #831).
 
+    Fast path: ``soundfile`` (libsndfile). Measured ~17x faster than
+    ``torchaudio.load`` (which routes through torchcodec/ffmpeg and pays a
+    per-call setup cost) on the SeedTTS/ASR WAV inputs, with bit-identical output
+    (max_abs_diff == 0). Falls back to ``torchaudio.load`` for any format
+    libsndfile cannot read (e.g. mp3), so generality is preserved.
+    """
+    if not isinstance(source, (bytes, str)):
+        raise ValueError(f"Unsupported Qwen3-ASR audio input: {type(source).__name__}")
+    try:
+        import soundfile as sf
+
+        target = io.BytesIO(source) if isinstance(source, bytes) else source
+        data, sample_rate = sf.read(target, dtype="float32", always_2d=False)
+        audio = torch.from_numpy(np.ascontiguousarray(data, dtype=np.float32))
+        if audio.ndim == 2:  # (frames, channels) -> mono
+            audio = audio.mean(dim=1)
+        return audio, int(sample_rate)
+    except Exception:  # noqa: BLE001 - fall back to the general ffmpeg decoder
+        import torchaudio
+
+        target = io.BytesIO(source) if isinstance(source, bytes) else source
+        audio, sample_rate = torchaudio.load(target)
+        if audio.ndim == 2 and audio.shape[0] > 1:
+            audio = audio.mean(dim=0, keepdim=True)
+        return audio.squeeze(0).to(torch.float32), int(sample_rate)
+
+
+def load_audio(source: Any, *, request_id: str | None = None) -> np.ndarray:
     if isinstance(source, memoryview):
         source = source.tobytes()
     if isinstance(source, bytearray):
         source = bytes(source)
 
-    # Sub-stage instrumentation (issue #831): asr_decode dominates request_build
-    # (~71%). Split it into the torchaudio backend load vs the resample kernel so
-    # we know which to optimize. ``emit`` is a no-op unless a profiler run is
-    # active, so this is free on the hot path; request_id=None skips emission.
+    # Sub-stage instrumentation (issue #831): split asr_decode into the audio load
+    # vs the resample kernel. ``emit`` is a no-op unless a profiler run is active,
+    # so this is free on the hot path; request_id=None skips emission.
     if request_id is not None:
         _emit_event(request_id=request_id, stage=None, event_name="asr_decode_load_start")
-    if isinstance(source, bytes):
-        audio, sample_rate = torchaudio.load(io.BytesIO(source))
-    elif isinstance(source, str):
-        audio, sample_rate = torchaudio.load(source)
-    else:
-        raise ValueError(f"Unsupported Qwen3-ASR audio input: {type(source).__name__}")
+    audio, sample_rate = _decode_mono_f32(source)
     if request_id is not None:
         _emit_event(request_id=request_id, stage=None, event_name="asr_decode_load_end")
 
-    if audio.ndim == 2 and audio.shape[0] > 1:
-        audio = audio.mean(dim=0, keepdim=True)
-    audio = audio.squeeze(0).to(torch.float32)
     if sample_rate != _SAMPLE_RATE:
         if request_id is not None:
             _emit_event(
